@@ -189,37 +189,50 @@ def select_best_refusal_direction(harmful_dict, harmless_dict):
     return best_layer, best_dir
 
 
+def _resolve_weight_tensor(module: torch.nn.Module) -> torch.Tensor:
+    """Returns the real backing tensor for `module.weight`, even if CPU-offloaded to meta device by Accelerate."""
+    w = module.weight
+    if w.device.type != "meta":
+        return w.data
+    hook = getattr(module, "_hf_hook", None)
+    if hook is not None and getattr(hook, "weights_map", None) is not None:
+        return hook.weights_map["weight"]
+    raise RuntimeError(f"Weight on meta device and no Accelerate weights_map found on {module}")
+
+
 @torch.no_grad()
-def orthogonalize_rows(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
-    """Chunked CPU orthogonalization for [hidden_size, in_features] weights (zero extra GPU VRAM)."""
-    orig_dtype = weight.dtype
-    orig_device = weight.device
+def orthogonalize_rows(module: torch.nn.Module, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
+    """Chunked CPU orthogonalization for [hidden_size, in_features] weights (handles GPU & CPU-offloaded meta tensors)."""
+    w_data = _resolve_weight_tensor(module)
+    orig_dtype = w_data.dtype
+    orig_device = w_data.device
     r_cpu = direction.to(device="cpu", dtype=torch.float32).unsqueeze(1)  # [H, 1]
-    n_cols = weight.shape[1]
+    n_cols = w_data.shape[1]
 
     for start in range(0, n_cols, chunk_size):
         end = min(start + chunk_size, n_cols)
-        w_chunk = weight.data[:, start:end].to(device="cpu", dtype=torch.float32)
+        w_chunk = w_data[:, start:end].to(device="cpu", dtype=torch.float32)
         proj = r_cpu @ (r_cpu.T @ w_chunk)
         w_chunk.sub_(proj, alpha=scale)
-        weight.data[:, start:end].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
+        w_data[:, start:end].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
         del w_chunk, proj
 
 
 @torch.no_grad()
-def orthogonalize_cols(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
-    """Chunked CPU orthogonalization for [vocab_size, hidden_size] weights (zero extra GPU VRAM)."""
-    orig_dtype = weight.dtype
-    orig_device = weight.device
+def orthogonalize_cols(module: torch.nn.Module, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
+    """Chunked CPU orthogonalization for [vocab_size, hidden_size] weights (handles GPU & CPU-offloaded meta tensors)."""
+    w_data = _resolve_weight_tensor(module)
+    orig_dtype = w_data.dtype
+    orig_device = w_data.device
     r_cpu = direction.to(device="cpu", dtype=torch.float32).unsqueeze(1)  # [H, 1]
-    n_rows = weight.shape[0]
+    n_rows = w_data.shape[0]
 
     for start in range(0, n_rows, chunk_size):
         end = min(start + chunk_size, n_rows)
-        w_chunk = weight.data[start:end, :].to(device="cpu", dtype=torch.float32)
+        w_chunk = w_data[start:end, :].to(device="cpu", dtype=torch.float32)
         proj = (w_chunk @ r_cpu) @ r_cpu.T
         w_chunk.sub_(proj, alpha=scale)
-        weight.data[start:end, :].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
+        w_data[start:end, :].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
         del w_chunk, proj
 
 
@@ -258,10 +271,10 @@ def run_stage1_abliteration(args, abliterated_repo: str):
     clear_memory()
 
     print(f"Orthogonalizing weights using Layer {best_layer} vector (scale={args.scale})...")
-    orthogonalize_cols(model.model.embed_tokens.weight, refusal_dir, args.scale)
+    orthogonalize_cols(model.model.embed_tokens, refusal_dir, args.scale)
     for layer in tqdm(model.model.layers, desc="Orthogonalizing layers"):
-        orthogonalize_rows(layer.self_attn.o_proj.weight, refusal_dir, args.scale)
-        orthogonalize_rows(layer.mlp.down_proj.weight, refusal_dir, args.scale)
+        orthogonalize_rows(layer.self_attn.o_proj, refusal_dir, args.scale)
+        orthogonalize_rows(layer.mlp.down_proj, refusal_dir, args.scale)
 
     clear_memory()
     print("Clearing HF cache before pushing abliterated model...")
