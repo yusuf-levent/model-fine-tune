@@ -190,23 +190,37 @@ def select_best_refusal_direction(harmful_dict, harmless_dict):
 
 
 @torch.no_grad()
-def orthogonalize_rows(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float):
+def orthogonalize_rows(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
+    """Chunked CPU orthogonalization for [hidden_size, in_features] weights (zero extra GPU VRAM)."""
     orig_dtype = weight.dtype
-    r = direction.to(device=weight.device, dtype=torch.float32).unsqueeze(1)
-    w = weight.data.to(dtype=torch.float32)
-    proj = r @ (r.T @ w)
-    weight.data.copy_((w - scale * proj).to(orig_dtype))
-    del r, w, proj
+    orig_device = weight.device
+    r_cpu = direction.to(device="cpu", dtype=torch.float32).unsqueeze(1)  # [H, 1]
+    n_cols = weight.shape[1]
+
+    for start in range(0, n_cols, chunk_size):
+        end = min(start + chunk_size, n_cols)
+        w_chunk = weight.data[:, start:end].to(device="cpu", dtype=torch.float32)
+        proj = r_cpu @ (r_cpu.T @ w_chunk)
+        w_chunk.sub_(proj, alpha=scale)
+        weight.data[:, start:end].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
+        del w_chunk, proj
 
 
 @torch.no_grad()
-def orthogonalize_cols(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float):
+def orthogonalize_cols(weight: torch.nn.Parameter, direction: torch.Tensor, scale: float, chunk_size: int = 2048):
+    """Chunked CPU orthogonalization for [vocab_size, hidden_size] weights (zero extra GPU VRAM)."""
     orig_dtype = weight.dtype
-    r = direction.to(device=weight.device, dtype=torch.float32).unsqueeze(1)
-    w = weight.data.to(dtype=torch.float32)
-    proj = (w @ r) @ r.T
-    weight.data.copy_((w - scale * proj).to(orig_dtype))
-    del r, w, proj
+    orig_device = weight.device
+    r_cpu = direction.to(device="cpu", dtype=torch.float32).unsqueeze(1)  # [H, 1]
+    n_rows = weight.shape[0]
+
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        w_chunk = weight.data[start:end, :].to(device="cpu", dtype=torch.float32)
+        proj = (w_chunk @ r_cpu) @ r_cpu.T
+        w_chunk.sub_(proj, alpha=scale)
+        weight.data[start:end, :].copy_(w_chunk.to(device=orig_device, dtype=orig_dtype))
+        del w_chunk, proj
 
 
 def run_stage1_abliteration(args, abliterated_repo: str):
@@ -215,7 +229,7 @@ def run_stage1_abliteration(args, abliterated_repo: str):
     print("=" * 60)
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
-    max_memory = {0: "13GiB", 1: "13GiB", "cpu": "24GiB"} if torch.cuda.device_count() >= 2 else None
+    max_memory = {0: "12GiB", 1: "12GiB", "cpu": "24GiB"} if torch.cuda.device_count() >= 2 else None
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
