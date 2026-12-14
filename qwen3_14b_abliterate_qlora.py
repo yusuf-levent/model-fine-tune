@@ -22,6 +22,9 @@ import gc
 import os
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+os.environ.setdefault("HF_DATASETS_CACHE", "/tmp/hf_cache/datasets")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import shutil
 import torch
 from datasets import Dataset, load_dataset
@@ -83,9 +86,14 @@ def parse_args():
 
 
 def clear_hf_cache():
-    hf_cache = os.path.expanduser("~/.cache/huggingface/hub")
-    if os.path.exists(hf_cache):
-        shutil.rmtree(hf_cache, ignore_errors=True)
+    candidates = [
+        os.path.join(os.environ.get("HF_HOME", "/tmp/hf_cache"), "hub"),
+        os.path.join(os.environ.get("HF_HOME", "/tmp/hf_cache"), "datasets"),
+        os.path.expanduser("~/.cache/huggingface/hub"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def clear_memory():
