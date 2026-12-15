@@ -284,7 +284,6 @@ def run_stage1_abliteration(args, abliterated_repo: str):
         abliterated_repo,
         token=args.hf_token,
         max_shard_size="2GB",
-        safe_serialization=True,
     )
     tokenizer.push_to_hub(abliterated_repo, token=args.hf_token)
 
@@ -464,7 +463,6 @@ def run_stage3_merge(args, abliterated_repo: str, lora_repo: str, final_repo: st
         final_repo,
         token=args.hf_token,
         max_shard_size="2GB",
-        safe_serialization=True,
     )
     tokenizer.push_to_hub(final_repo, token=args.hf_token)
     print(f"[STAGE 3 COMPLETE] Final merged model: https://huggingface.co/{final_repo}\n")
