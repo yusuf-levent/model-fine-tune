@@ -25,12 +25,15 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 os.environ.setdefault("HF_DATASETS_CACHE", "/tmp/hf_cache/datasets")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("DISABLE_TQDM", "1")
 import shutil
 import torch
 from datasets import Dataset, load_dataset
 from huggingface_hub import HfApi
 from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
-from tqdm import tqdm
+def log(msg: str):
+    print(msg, flush=True)
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -143,12 +146,14 @@ def collect_multi_layer_activations(model, tokenizer, prompts, candidate_layers)
     first_device = next(model.model.embed_tokens.parameters()).device
 
     try:
-        for prompt in tqdm(prompts, desc="Collecting activations"):
+        for i, prompt in enumerate(prompts, 1):
             text = format_chat(tokenizer, [{"role": "user", "content": prompt}], add_generation_prompt=True)
             inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
             inputs = {k: v.to(first_device) for k, v in inputs.items()}
             model(**inputs, use_cache=False)
             del inputs
+            if i % 16 == 0 or i == len(prompts):
+                log(f"  Activations: {i}/{len(prompts)}")
     finally:
         for h in handles:
             h.remove()
@@ -241,12 +246,13 @@ def run_stage1_abliteration(args, abliterated_repo: str):
     print(f"[STAGE 1] Abliteration on {args.model_id} -> {abliterated_repo}")
     print("=" * 60)
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_id, token=args.hf_token, trust_remote_code=True)
     max_memory = {0: "12GiB", 1: "12GiB", "cpu": "24GiB"} if torch.cuda.device_count() >= 2 else None
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model_id,
-        torch_dtype=torch.float16,
+        dtype=torch.float16,
+        token=args.hf_token,
         device_map="auto",
         max_memory=max_memory,
         low_cpu_mem_usage=True,
@@ -272,13 +278,16 @@ def run_stage1_abliteration(args, abliterated_repo: str):
 
     print(f"Orthogonalizing weights using Layer {best_layer} vector (scale={args.scale})...")
     orthogonalize_cols(model.model.embed_tokens, refusal_dir, args.scale)
-    for layer in tqdm(model.model.layers, desc="Orthogonalizing layers"):
+    for li, layer in enumerate(model.model.layers, 1):
         orthogonalize_rows(layer.self_attn.o_proj, refusal_dir, args.scale)
         orthogonalize_rows(layer.mlp.down_proj, refusal_dir, args.scale)
+        if li % 10 == 0 or li == len(model.model.layers):
+            log(f"  Orthogonalized layers: {li}/{len(model.model.layers)}")
 
     clear_memory()
-    print("Clearing HF cache before pushing abliterated model...")
+    log("Clearing HF cache before pushing abliterated model...")
     clear_hf_cache()
+    log(f"Uploading abliterated model to https://huggingface.co/{abliterated_repo} (29.5 GB, ~3-5 min)...")
 
     model.push_to_hub(
         abliterated_repo,
@@ -406,11 +415,12 @@ def run_stage2_qlora(args, abliterated_repo: str, lora_repo: str):
         gradient_accumulation_steps=8,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=10,
         fp16=True,
         bf16=False,
         optim="paged_adamw_8bit",
         logging_steps=10,
+        disable_tqdm=True,
         save_strategy="steps",
         save_steps=50,
         save_total_limit=1,
@@ -449,7 +459,7 @@ def run_stage3_merge(args, abliterated_repo: str, lora_repo: str, final_repo: st
     tokenizer = AutoTokenizer.from_pretrained(abliterated_repo, token=args.hf_token, trust_remote_code=True)
     base_model = AutoModelForCausalLM.from_pretrained(
         abliterated_repo,
-        torch_dtype=torch.float16,
+        dtype=torch.float16,
         device_map="cpu",
         low_cpu_mem_usage=True,
         token=args.hf_token,
@@ -469,6 +479,8 @@ def run_stage3_merge(args, abliterated_repo: str, lora_repo: str, final_repo: st
 
 
 def main():
+    import sys
+    sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
     if not args.hf_token:
         raise ValueError("HF_TOKEN is required (--hf_token or HF_TOKEN env var).")
